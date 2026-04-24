@@ -1,0 +1,15 @@
+{
+  "python.languageServer": "Pylance",
+  "python.analysis.typeCheckingMode": "basic",
+  "python.analysis.diagnosticMode": "openFilesOnly",
+  "pyrefly.enable": false,
+  "pyrefly.disableLanguageServices": true,
+  "[python]": {
+    "editor.defaultFormatter": "ms-python.python"
+  },
+  "editor.formatOnSave": false,
+  "files.exclude": {
+    "**/__pyrefly__": true,
+    "**/.pyrefly": true
+  }
+}
