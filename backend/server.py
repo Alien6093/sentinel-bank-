@@ -37,8 +37,9 @@ arbiter = SentinelArbiter()
 telemetry_queue: asyncio.Queue = None          # created inside lifespan
 _total_tx = 0
 _blocked = 0
-_active_threats = 0
 _quarantined_ips: set = set()
+# Track (timestamp, score) for rolling active-threat window
+_threat_events: list = []  # list of (unix_time, score)
 
 
 # ─── WebSocket Hub ─────────────────────────────────────────────────────────────
@@ -71,7 +72,7 @@ ws_manager = ConnectionManager()
 # ─── Background: Queue Processor ───────────────────────────────────────────────
 async def _process_queue():
     """Drain telemetry queue → ML score → DB write → WS broadcast."""
-    global _total_tx, _blocked, _active_threats, _quarantined_ips
+    global _total_tx, _blocked, _quarantined_ips, _threat_events
 
     while True:
         try:
@@ -92,17 +93,23 @@ async def _process_queue():
             graph_payload = _build_graph_payload(packet, result)
 
             if score >= THRESHOLD_WARN:
-                _active_threats += 1
+                # Record this threat for rolling-window active count
+                _threat_events.append((time.time(), score))
                 if action in ("KILL_TCP_RST", "QUARANTINE_IP"):
                     _blocked += 1
                 if action == "QUARANTINE_IP":
                     _quarantined_ips.add(packet.source_ip)
 
-                # Gemini explanation (async, non-blocking)
-                explanation = await xai_engine.explain_threat(
-                    packet.dict(), score, action, rule_triggers
-                )
-                db.set_explanation(event_id, explanation)
+                # Only call Gemini for high-severity threats (KILL/QUARANTINE)
+                # This saves ~90% of API quota — WARN/THROTTLE get a local explanation
+                if action in ("KILL_TCP_RST", "QUARANTINE_IP"):
+                    explanation = await xai_engine.explain_threat(
+                        packet.model_dump(), score, action, rule_triggers
+                    )
+                    db.set_explanation(event_id, explanation)
+                else:
+                    triggers_str = ', '.join(rule_triggers) if rule_triggers else 'Behavioral anomaly detected by IsolationForest ML'
+                    explanation = f"Score {score:.0f} [{action}] — {triggers_str}"
 
                 threat_payload = {
                     "event_id": event_id,
@@ -138,24 +145,24 @@ async def _process_queue():
 # ─── Background: Stats Broadcaster (every 2 seconds) ──────────────────────────
 async def _broadcast_stats():
     """Push live stats to all connected WS clients every 2 seconds."""
-    global _total_tx, _blocked, _active_threats, _quarantined_ips
+    global _total_tx, _blocked, _quarantined_ips, _threat_events
     while True:
         await asyncio.sleep(2)
         try:
-            # Compute TPS from the arbiter's IP activity window
-            tps = round(
-                sum(len(v) for v in arbiter.ip_history.values()) / 60.0, 1
-            )
-            threat_score = round(
-                sum(
-                    abs(arbiter.model.decision_function([[0, 0, 0, 0, 0, 0, 0, 0]])[0]) * 50 + 50
-                    for _ in range(1)
-                ),
-                1,
-            )
+            # Compute TPS: count events in ip_history across last 60 s window
+            now_t = time.time()
+            tps = round(sum(len(v) for v in arbiter.ip_history.values()) / 60.0, 2)
+
+            # Active threats = events with score >= THRESHOLD_WARN in last 60 s
+            _threat_events = [e for e in _threat_events if now_t - e[0] <= 60]
+            active_threats = len(_threat_events)
+
+            # Threat score = highest score seen in last 60 s (or 0)
+            threat_score = round(max((e[1] for e in _threat_events), default=0.0), 1)
+
             stats_payload = {
                 "tps": tps,
-                "active_threats": _active_threats,
+                "active_threats": active_threats,
                 "blocked": _blocked,
                 "total_tx": _total_tx,
                 "threat_score": min(100.0, threat_score),
@@ -191,7 +198,13 @@ def _build_graph_payload(packet: TelemetryPacket, result: dict) -> dict:
         "event_type": packet.event_type,
         "is_threat": score >= THRESHOLD_WARN,
     }
-    return {"nodes": [node], "edges": [edge]}
+    bank_core = {
+        "id": "BANK_CORE",
+        "label": "BANK_CORE",
+        "threat_level": "safe",
+        "transaction_count": _total_tx,
+    }
+    return {"nodes": [bank_core, node], "edges": [edge]}
 
 
 # ─── App Lifecycle ─────────────────────────────────────────────────────────────
@@ -245,13 +258,16 @@ async def ingest_telemetry(packet: TelemetryPacket):
 
 @app.get("/api/stats")
 async def get_stats():
-    tps = round(sum(len(v) for v in arbiter.ip_history.values()) / 60.0, 1)
+    now_t = time.time()
+    tps = round(sum(len(v) for v in arbiter.ip_history.values()) / 60.0, 2)
+    active_threats = len([e for e in _threat_events if now_t - e[0] <= 60])
+    threat_score = round(max((e[1] for e in _threat_events if now_t - e[0] <= 60), default=0.0), 1)
     return {
         "tps": tps,
-        "active_threats": _active_threats,
+        "active_threats": active_threats,
         "blocked": _blocked,
         "total_tx": _total_tx,
-        "threat_score": 0.0,
+        "threat_score": min(100.0, threat_score),
         "quarantined_ips": len(_quarantined_ips),
     }
 

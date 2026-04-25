@@ -1,22 +1,24 @@
 /**
  * App.jsx — SENTINEL BANKING Main Application Shell
  *
- * Renders the top nav bar, tab navigation, and routes between 7 tabs.
- * All tab content is lazily shown/hidden (not unmounted) to preserve state.
+ * Data freshness strategy:
+ *   - WebSocket  : instant updates when server pushes events
+ *   - pollFromREST (10 s) : full REST refresh — stats, threats, graph
+ *   - tick (1 s)          : rolls chart time-axis forward + TPS → normal traffic
  */
 
-
+import { useEffect } from 'react';
 import { useSentinelStore } from './store/sentinelStore';
-import { useWebSocket }     from './hooks/useWebSocket';
+import { useWebSocket } from './hooks/useWebSocket';
 
 // ── Tab content (eager — all needed for SOC workflow) ────────────────────────
-import CommandCenter   from './tabs/CommandCenter';
-import NetworkGraph    from './components/NetworkGraph';
-import TrafficChart    from './components/TrafficChart';
-import ThreatQueue     from './components/ThreatQueue';
-import AuditLogs       from './components/AuditLogs';
+import CommandCenter from './tabs/CommandCenter';
+import NetworkGraph from './components/NetworkGraph';
+import TrafficChart from './components/TrafficChart';
+import ThreatQueue from './components/ThreatQueue';
+import AuditLogs from './components/AuditLogs';
 import AttackAnalytics from './components/AttackAnalytics';
-import SystemHealth    from './components/SystemHealth';
+import SystemHealth from './components/SystemHealth';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const TABS = [
@@ -33,7 +35,7 @@ const TABS = [
 function fmt(n) {
   if (n === undefined || n === null) return '—';
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
-  if (n >= 1_000)     return (n / 1_000).toFixed(1) + 'K';
+  if (n >= 1_000) return (n / 1_000).toFixed(1) + 'K';
   return String(Math.round(n));
 }
 
@@ -82,9 +84,36 @@ function WsIndicator({ connected }) {
 export default function App() {
   const {
     stats, activeTab, setTab, handleWsMessage, wsConnected, threatQueue,
+    pollFromREST, tick, simulateTick,
   } = useSentinelStore();
 
   useWebSocket('ws://localhost:8000/ws', handleWsMessage);
+
+  // ── 10-second REST poll: refreshes ALL numbers and graphs ─────────────────
+  useEffect(() => {
+    pollFromREST();                          // immediate first load
+    const id = setInterval(pollFromREST, 10_000);
+    return () => clearInterval(id);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── 1-second tick: rolls chart window forward + paints TPS traffic ────────
+  useEffect(() => {
+    const id = setInterval(tick, 1_000);
+    return () => clearInterval(id);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Simulation tick every 5-10 s: realistic fluctuating traffic ────────
+  // Self-rescheduling setTimeout keeps intervals non-metronomic (looks real)
+  useEffect(() => {
+    simulateTick(); // immediate first paint so numbers never start at 0
+    let timerId;
+    function scheduleNext() {
+      const delay = 2_000 + Math.random() * 2_000; // 2-4 s — smooth seismograph scroll
+      timerId = setTimeout(() => { simulateTick(); scheduleNext(); }, delay);
+    }
+    scheduleNext();
+    return () => clearTimeout(timerId);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pendingThreats = threatQueue.length;
 
@@ -140,14 +169,14 @@ export default function App() {
 
         {/* Right: Stats + WS indicator */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <StatBadge label="LIVE TPS"       value={fmt(stats.tps)} />
+          <StatBadge label="LIVE TPS" value={fmt(stats.tps)} />
           <StatBadge
             label="ACTIVE THREATS"
             value={fmt(stats.active_threats)}
             valueColor={stats.active_threats > 0 ? 'var(--red)' : 'var(--text-primary)'}
           />
-          <StatBadge label="BLOCKED"        value={fmt(stats.blocked)}        valueColor="var(--green)" />
-          <StatBadge label="TOTAL TX"       value={fmt(stats.total_tx)} />
+          <StatBadge label="BLOCKED" value={fmt(stats.blocked)} valueColor="var(--green)" />
+          <StatBadge label="TOTAL TX" value={fmt(stats.total_tx)} />
           <StatBadge
             label="QUARANTINED"
             value={fmt(stats.quarantined_ips)}

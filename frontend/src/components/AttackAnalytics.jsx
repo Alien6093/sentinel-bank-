@@ -233,6 +233,7 @@ export default function AttackAnalytics() {
                     type="number"
                     tick={{ fill: 'var(--text-muted)', fontSize: 9, fontFamily: 'JetBrains Mono' }}
                     tickLine={false} axisLine={false}
+                    domain={[0, Math.max(5, Math.ceil((topIpData[0]?.count || 1) * 1.2))]}
                   />
                   <YAxis
                     type="category" dataKey="ip" width={110}

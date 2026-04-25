@@ -275,6 +275,13 @@ def get_graph_snapshot() -> dict:
                 "is_threat": s >= 40,
             })
 
-        return {"nodes": nodes, "edges": edges}
+        # Always include BANK_CORE as the central hub node
+        bank_core = {
+            "id": "BANK_CORE",
+            "label": "BANK_CORE",
+            "threat_level": "safe",
+            "transaction_count": sum(r["tx_count"] for r in rows),
+        }
+        return {"nodes": [bank_core] + nodes, "edges": edges}
     finally:
         conn.close()

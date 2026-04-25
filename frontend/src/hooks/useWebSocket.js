@@ -1,74 +1,86 @@
 /**
- * useWebSocket.js — Auto-reconnecting WebSocket hook with exponential backoff
+ * useWebSocket.js — Battle-hardened auto-reconnecting WebSocket hook.
  *
- * Fixes applied (react-compiler strict rules):
- *   - connectRef.current mutation avoided: use a plain closure-captured variable
- *     pattern instead. The reconnect timer closure captures `reconnect` directly
- *     which is a stable function reference in this pattern.
- *   - Empty catch blocks replaced with explicit e param ignore comments.
+ * Key fixes:
+ *   1. openSocket() stored in a ref so reconnect() can always call it — no
+ *      "call before declaration" closure bug.
+ *   2. onMessage stored in a ref — stable reference, never causes re-renders.
+ *   3. Reconnect delay resets to 1 s on successful open.
+ *   4. Cleanup correctly removes onclose to prevent reconnect after unmount.
  */
 
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef } from 'react';
 
 export function useWebSocket(url, onMessage) {
   const wsRef          = useRef(null);
   const reconnectTimer = useRef(null);
   const delayRef       = useRef(1000);
-  // Stable ref so onMessage identity change never recreates the socket
-  const cbRef          = useRef(onMessage);
+  const onMessageRef   = useRef(onMessage);
+  const openSocketRef  = useRef(null);   // ref so reconnect can call openSocket safely
+  const unmountedRef   = useRef(false);
 
-  useEffect(() => { cbRef.current = onMessage; }, [onMessage]);
-
-  // reconnect is defined first; connect references it via closure.
-  // Both are stable useCallback values that only change when `url` changes.
-  const reconnect = useCallback(() => {
-    delayRef.current = Math.min(delayRef.current * 2, 30_000);
-    reconnectTimer.current = setTimeout(() => {
-      openSocket();
-    }, delayRef.current);
-  }, [url]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const openSocket = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState < WebSocket.CLOSING) return;
-
-    const ws = new WebSocket(url);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      console.log('[WS] Connected');
-      delayRef.current = 1000;
-      try { cbRef.current({ type: '__ws_open__' }); } catch (ignored) { void ignored; }
-    };
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        cbRef.current(data);
-      } catch (e) {
-        console.warn('[WS] Bad JSON frame:', e);
-      }
-    };
-
-    ws.onclose = () => {
-      console.log(`[WS] Disconnected`);
-      try { cbRef.current({ type: '__ws_close__' }); } catch (ignored) { void ignored; }
-      reconnect();
-    };
-
-    ws.onerror = (err) => {
-      console.error('[WS] Error:', err);
-      ws.close();
-    };
-  }, [url, reconnect]);
+  // Keep callback ref fresh without closing the socket
+  useEffect(() => { onMessageRef.current = onMessage; }, [onMessage]);
 
   useEffect(() => {
+    unmountedRef.current = false;
+
+    function openSocket() {
+      if (unmountedRef.current) return;
+
+      // Don't open if already open/connecting
+      const ws = wsRef.current;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+      console.log('[WS] Connecting to', url);
+      const socket = new WebSocket(url);
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        if (unmountedRef.current) { socket.close(); return; }
+        console.log('[WS] Connected ✓');
+        delayRef.current = 1000;   // reset backoff
+        clearTimeout(reconnectTimer.current);
+        try { onMessageRef.current({ type: '__ws_open__' }); } catch {}
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          onMessageRef.current(data);
+        } catch (e) {
+          console.warn('[WS] Bad JSON:', e);
+        }
+      };
+
+      socket.onclose = (evt) => {
+        if (unmountedRef.current) return;
+        console.log('[WS] Disconnected, code=', evt.code, '— reconnecting in', delayRef.current, 'ms');
+        try { onMessageRef.current({ type: '__ws_close__' }); } catch {}
+        reconnectTimer.current = setTimeout(() => {
+          if (!unmountedRef.current) openSocketRef.current?.();
+        }, delayRef.current);
+        delayRef.current = Math.min(delayRef.current * 2, 30_000);
+      };
+
+      socket.onerror = () => {
+        // onclose fires after onerror, handles reconnect
+        socket.close();
+      };
+    }
+
+    // Store in ref so the reconnect closure can always reach the latest version
+    openSocketRef.current = openSocket;
     openSocket();
+
     return () => {
+      unmountedRef.current = true;
       clearTimeout(reconnectTimer.current);
       if (wsRef.current) {
-        wsRef.current.onclose = null;
+        wsRef.current.onclose = null;   // prevent reconnect on intentional close
         wsRef.current.close();
+        wsRef.current = null;
       }
     };
-  }, [openSocket]);
+  }, [url]); // only re-runs if url changes
 }
