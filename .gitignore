@@ -1,0 +1,17 @@
+# Python / Backend
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+sentinel.db
+sentinel.db-shm
+sentinel.db-wal
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+
+# OS Files
+.DS_Store
